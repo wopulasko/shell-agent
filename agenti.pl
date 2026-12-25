@@ -495,6 +495,12 @@ sub llm_response {
     # trailing newlines stripped.
     utf8::encode($content);
     $content =~ s/\n+\z//;
+
+    # Some models append a stray closing parameter tag to their reply.
+    # It is a formatting artefact, not part of the answer, so cut off the
+    # tag (and any blank space around it) before returning the content.
+    $content =~ s/(?:\s*<\/parameter>)+\s*\z//;
+    $content =~ s/\n+\z//;
     return $content;
 }
 
