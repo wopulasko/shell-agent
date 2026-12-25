@@ -445,7 +445,7 @@ sub llm_response {
     };
 
     my $payload = JSON::PP->new->encode({
-        model       => 'glm-5.3-flash',
+        model       => 'deepseek-v4.1-flash-1214',
         messages    => \@payload_messages,
         temperature => 0,
     });
@@ -491,17 +491,227 @@ sub llm_response {
     }
     return '' unless defined $content;
 
+    # DeepSeek sometimes leaks its DSML tool-call markup into the reply
+    # despite the plain-text COMMAND:/RESPONSE:/DONE: protocol.  Turn a
+    # leaked bash call back into the protocol and strip the leftover tags
+    # before the main loop looks at the response.
+    $content = normalize_llm_content($content);
+
     # Keep the function's historical return convention: UTF-8 bytes with
     # trailing newlines stripped.
     utf8::encode($content);
     $content =~ s/\n+\z//;
-
-    # Some models append a stray closing parameter tag to their reply.
-    # It is a formatting artefact, not part of the answer, so cut off the
-    # tag (and any blank space around it) before returning the content.
-    $content =~ s/(?:\s*<\/parameter>)+\s*\z//;
-    $content =~ s/\n+\z//;
     return $content;
+}
+
+## DeepSeek's leaked tool-call markup looks like:
+##
+##   <｜DSML｜tool_calls>
+##   <｜DSML｜invoke name="bash">
+##   <｜DSML｜parameter name="command" string="true">ls -la</｜DSML｜parameter>
+##   </｜DSML｜invoke>
+##   </｜DSML｜tool_calls>
+##
+## Older/malformed variants drop the DSML delimiter and look like plain
+## XML (<invoke>, <parameter>, </parameter>), or leave just a closing
+## tag such as </parameter> at the end of an otherwise valid answer.
+## None of that markup may reach the shell: it is not a command.
+sub normalize_llm_content {
+    my ($content) = @_;
+    return '' unless defined $content;
+
+    $content =~ s/\r\n?/\n/g;
+
+    my ($kind, $body);
+    if ($content =~ /\A\s*(COMMAND|RESPONSE|DONE):[ \t]?(.*)\z/s) {
+        ($kind, $body) = ($1, $2);
+    }
+    else {
+        $body = $content;
+    }
+
+    if (defined $kind) {
+        if ($kind eq 'COMMAND') {
+            my $cmd = _extract_dsml_command($body, 1);
+            $body = defined $cmd ? $cmd : $body;
+            $body = _strip_model_tags($body);
+            # Commands tolerate (and the shell ignores) surrounding space;
+            # trimming keeps the displayed $ line tidy.
+            $body =~ s/\A\s+//;
+            $body =~ s/\s+\z//;
+        }
+        else {
+            # RESPONSE/DONE is human-readable text, never a command: only
+            # remove formatting debris and leave the wording (including
+            # any indentation) intact.
+            $body = _strip_model_tags($body);
+            $body =~ s/[ \t]+\z//;
+            $body =~ s/\n+\z//;
+        }
+        return "$kind: $body";
+    }
+
+    # A leaked DSML bash call may arrive without a COMMAND: prefix at all.
+    # In that case the markup itself makes the intent unambiguous.
+    my $cmd = _extract_dsml_command($body);
+    if (defined $cmd) {
+        $cmd = _strip_model_tags($cmd);
+        $cmd =~ s/\A\s+//;
+        $cmd =~ s/\s+\z//;
+        return "COMMAND: $cmd";
+    }
+
+    return _strip_model_tags($content);
+}
+
+## Regex pieces for DSML tags.  The real delimiter is the fullwidth
+## vertical bar U+FF5C; ASCII '|' is accepted too, as are malformed
+## variants that omit the delimiter.
+sub _dsml_patterns {
+    my $bar  = qr{[\x{FF5C}|]};
+    my $mark = qr{(?:$bar\s*DSML\s*$bar|DSML\s*$bar|DSML(?=\s|/|>))\s*};
+    return ($bar, $mark);
+}
+
+## Value of one attribute in a markup tag, with or without quotes.
+sub _attr_value {
+    my ($attrs, $name) = @_;
+    return '' unless defined $attrs;
+    if ($attrs =~ /\b\Q$name\E\s*=\s*"([^"]*)"/s) {
+        return $1;
+    }
+    if ($attrs =~ /\b\Q$name\E\s*=\s*'([^']*)'/s) {
+        return $1;
+    }
+    if ($attrs =~ /\b\Q$name\E\s*=\s*([^\s>]+)/s) {
+        return $1;
+    }
+    return '';
+}
+
+## All <parameter ...>...</parameter> blocks in a reply, including the
+## DSML-qualified form.  Returns (name, value) pairs.
+sub _dsml_params {
+    my ($text) = @_;
+    my ($bar, $mark) = _dsml_patterns();
+    my @params;
+
+    while ($text =~ m{
+        <\s*(?:$mark)?\s*parameter\b([^>]*)>
+        (.*?)
+        <\s*/\s*(?:$mark)?\s*/?\s*parameter\s*>
+    }gsix) {
+        push @params, {
+            name  => _attr_value($1, 'name'),
+            value => $2,
+        };
+    }
+    return @params;
+}
+
+## Try to recover the shell command from leaked DSML/XML tool-call
+## markup.  Returns undef when the reply is not a bash call.
+sub _extract_dsml_command {
+    my ($text, $assume_command) = @_;
+    return undef unless defined $text;
+
+    my @params = _dsml_params($text);
+    for my $param (@params) {
+        return $param->{value}
+            if $param->{name} =~ /\A(?:command|cmd|shell(?:_?command)?|bash(?:_?command)?|script|code)\z/i;
+    }
+
+    # A bare, unnamed parameter is still the command when the model
+    # already used the COMMAND: protocol.
+    if ($assume_command && @params == 1 && $params[0]{name} eq '') {
+        return $params[0]{value};
+    }
+
+    my ($bar, $mark) = _dsml_patterns();
+    my $tool = '';
+    if ($text =~ m{<\s*(?:$mark)?\s*invoke\b([^>]*)>}six) {
+        $tool = _attr_value($1, 'name');
+    }
+
+    # A shell-tool call with exactly one parameter is unambiguous even
+    # when the model picked a non-standard parameter name.
+    if (@params == 1
+        && $tool =~ /(?:bash|shell|terminal|exec(?:ute)?|command|run)/i)
+    {
+        return $params[0]{value};
+    }
+
+    # Malformed variant: the command is placed straight inside <invoke>
+    # with no <parameter> wrapper.
+    if ($tool =~ /(?:bash|shell|terminal|exec(?:ute)?|command|run)/i
+        && $text =~ m{<\s*(?:$mark)?\s*invoke\b[^>]*>(.*?)<\s*/\s*(?:$mark)?\s*/?\s*invoke\s*>}six)
+    {
+        return $1;
+    }
+
+    return undef;
+}
+
+## Remove DSML and tool-call tag debris from any remaining text, while
+## keeping the contents of tags (e.g. the command inside <parameter>)
+## and never touching ordinary shell redirections like "cat < file > out".
+sub _strip_model_tags {
+    my ($text) = @_;
+    return '' unless defined $text;
+    my ($bar, $mark) = _dsml_patterns();
+
+    # First unwrap matched pairs, keeping their contents.  This handles
+    # bare <parameter>...</parameter> and <invoke>...</invoke> blocks
+    # that carry no attributes.
+    $text =~ s{
+        <\s*(?:$mark)?\s*parameter\b[^>]*>
+        (.*?)
+        <\s*/\s*(?:$mark)?\s*/?\s*parameter\s*>
+    }{$1}gsix;
+    $text =~ s{
+        <\s*(?:$mark)?\s*invoke\b[^>]*>
+        (.*?)
+        <\s*/\s*(?:$mark)?\s*/?\s*invoke\s*>
+    }{$1}gsix;
+
+    # Any remaining tag carrying the DSML delimiter is formatting debris,
+    # even if the model invented a wrapper tag name not listed below.
+    $text =~ s{
+        </?\s*$bar\s*DSML\s*$bar\s*/?\s*
+        [A-Za-z_][A-Za-z0-9_:-]*\b[^>]*>
+    }{}gsix;
+
+    # A bare <DSML> wrapper, if one ever appears.
+    $text =~ s{</?DSML\s*>}{}gsix;
+
+    # Plain XML-style closing tool-call tags, notably </parameter>.
+    # They start immediately with "</" so shell syntax such as
+    # "cat < file > out" cannot be mistaken for one.
+    $text =~ s{
+        </
+        (?:function_calls|function_call|tool_calls|tool_call|invoke|parameter)
+        \s*>
+    }{}gsix;
+
+    # Unadorned wrapper opens (<tool_calls>, <function_calls>, ...).
+    $text =~ s{
+        <
+        (?:function_calls|function_call|tool_calls|tool_call)
+        \s*>
+    }{}gsix;
+
+    # <invoke> and <parameter> only look like leaked markup when they
+    # carry attributes such as name="..."; otherwise a command like
+    # "cat < invoke > out" must be left alone.
+    $text =~ s{
+        <
+        (?:invoke|parameter)
+        \b
+        (?=[^>]*\b(?:name|string|type)\s*=)
+        [^>]*>
+    }{}gsix;
+
+    return $text;
 }
 
 ## Run one shell command, stdout and stderr merged, like $(sh -c ...) ##
