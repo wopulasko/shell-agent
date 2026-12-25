@@ -10,6 +10,8 @@ use strict;
 use warnings;
 
 use File::Path qw(make_path);    # ~/.agent_memory/ is created on demand
+use File::Temp qw(tempfile);     # request bodies must not live in argv
+use JSON::PP ();                 # build the API payload safely
 
 # Subdued, conventional ANSI colours:
 #   green   - user query
@@ -426,37 +428,74 @@ sub print_block {
 sub llm_response {
     my ($prompt, $messages) = @_;
 
-    # Replay every earlier turn as its own message, then ask about the
-    # current prompt; with an empty $messages this degenerates to a
-    # single user message, i.e. exactly the old request format.
-    my (@jq_args, @jq_msgs);
-    my $i = 0;
+    # Build the request in the Perl process.  Passing the conversation as
+    # command-line arguments (jq --arg ... and curl -d ...) makes the
+    # kernel reject execve() with E2BIG ("Argument list too long") once
+    # the conversation grows past the per-argument/ARG_MAX limit.
+    my @payload_messages;
     for my $msg (@$messages) {
-        my $var = 'c' . $i++;
-        push @jq_args, '--arg', $var, san($msg->{content});
-        push @jq_msgs, '{role:"' . $msg->{role} . '",content:$' . $var . '}';
+        push @payload_messages, {
+            role    => $msg->{role},
+            content => san($msg->{content}),
+        };
     }
-    push @jq_args, '--arg', 'p', san($prompt);
-    push @jq_msgs, '{role:"user",content:$p}';
+    push @payload_messages, {
+        role    => 'user',
+        content => san($prompt),
+    };
 
-    my $jq_program = '{model:"hy4-flash",'
-        . 'messages:[' . join(',', @jq_msgs) . '],'
-        . 'temperature:0}';
-    my $build = 'jq -n '
-        . join(' ', map { sh_quote($_) } @jq_args) . ' '
-        . sh_quote($jq_program);
-    my $payload = qx{$build};
-    $payload =~ s/\n+\z//;    # command substitution would strip them
+    my $payload = JSON::PP->new->encode({
+        model       => 'glm-5.3-flash',
+        messages    => \@payload_messages,
+        temperature => 0,
+    });
 
-    my $call = 'curl -s '
-        . sh_quote(($ENV{API_BASE} // '') . '/chat/completions')
-        . ' -H ' . sh_quote('Authorization: Bearer ' . ($ENV{VIBE_KEY} // ''))
-        . ' -H ' . sh_quote('Content-Type: application/json')
-        . ' -d ' . sh_quote($payload)
-        . ' | jq -r ' . sh_quote('.choices[0].message.content');
-    my $response = qx{$call};
-    $response =~ s/\n+\z//;
-    return $response;
+    # Put the request body in a temporary file and have curl read it from
+    # there.  The command line stays tiny no matter how large the
+    # conversation becomes.
+    my ($payload_fh, $payload_path) = tempfile(
+        'agenti-payload-XXXXXX', TMPDIR => 1, UNLINK => 1
+    );
+    binmode $payload_fh, ':raw';
+    print {$payload_fh} $payload;
+    close $payload_fh;
+
+    my @curl = (
+        'curl', '-s',
+        '-H', 'Authorization: Bearer ' . ($ENV{VIBE_KEY} // ''),
+        '-H', 'Content-Type: application/json',
+        '-d', '@' . $payload_path,
+        ($ENV{API_BASE} // '') . '/chat/completions',
+    );
+
+    my $response = '';
+    if (open my $curl_out, '-|', @curl) {
+        local $/;
+        $response = <$curl_out>;
+        $response = '' unless defined $response;
+        close $curl_out;
+    }
+    else {
+        warn "agenti.pl: cannot run curl: $!\n";
+        return '';
+    }
+
+    my $decoded = eval { JSON::PP->new->utf8->decode($response) };
+    my $content;
+    if (ref($decoded) eq 'HASH'
+        && ref($decoded->{choices}) eq 'ARRAY'
+        && ref($decoded->{choices}[0]) eq 'HASH'
+        && ref($decoded->{choices}[0]{message}) eq 'HASH')
+    {
+        $content = $decoded->{choices}[0]{message}{content};
+    }
+    return '' unless defined $content;
+
+    # Keep the function's historical return convention: UTF-8 bytes with
+    # trailing newlines stripped.
+    utf8::encode($content);
+    $content =~ s/\n+\z//;
+    return $content;
 }
 
 ## Run one shell command, stdout and stderr merged, like $(sh -c ...) ##
