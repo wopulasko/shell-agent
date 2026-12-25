@@ -38,7 +38,7 @@ if ($want_help) {
     print <<'HELP';
 Usage: agenti.pl [--no-context] [--help] [message ...]
 
-Interactive shell agent. Type a task, confirm the shell commands it
+Interactive shell agent. Type a task, confirm the Bash commands it
 proposes and it will execute them for you.  Ordinary conversation is
 answered directly, with no shell command involved.
 
@@ -191,7 +191,7 @@ while (1) {
 
     while (1) {
         my $prompt = <<"PROMPT";
-You are a shell agent.
+You are a Bash shell agent. Every COMMAND is executed with `bash -c`.
 
 Task:
 $task
@@ -211,18 +211,19 @@ task yields a reusable skill, put the script in
 files with a shell command when needed and never let either file
 exceed its word limit.
 
-Return EXACTLY ONE of:
-COMMAND: <one shell command>
+Return EXACTLY ONE of these lines and nothing else:
+COMMAND: <one Bash command>
 RESPONSE: <plain-text reply to the user>
 DONE: <short explanation>
 
-Use COMMAND only when a shell command must be run to accomplish the
+Use COMMAND only when a Bash command must be run to accomplish the
 task.  Use RESPONSE for ordinary conversation: greetings, questions,
 small talk and any message that needs no shell - answer with text
 alone and never invoke a shell just to reply.  Use DONE when the
 executed commands have completed the task; add a short explanation.
 
-Do not use markdown fences.
+Never return more than one of those lines in a reply, and never wrap a
+command in markdown fences.
 PROMPT
         chomp $prompt;
 
@@ -235,7 +236,7 @@ PROMPT
             unless $no_context;
 
         if ($response =~ /^COMMAND: /) {
-            my $cmd = substr($response, length('COMMAND: '));
+            my $cmd = san(substr($response, length('COMMAND: ')));
 
             print_block($YELLOW . '$ ' . $cmd . $RESET . "\n");
             print $YELLOW . 'Execute? [y/N] ' . $RESET;
@@ -269,7 +270,7 @@ PROMPT
             }
         }
         elsif ($response =~ /^RESPONSE: /) {
-            my $msg = substr($response, length('RESPONSE: '));
+            my $msg = san(substr($response, length('RESPONSE: ')));
             print_block($MAGENTA . $msg . $RESET . "\n");
             # A chat answer ends this turn just like DONE, but nothing
             # was executed, so the execution history stays untouched.
@@ -278,7 +279,7 @@ PROMPT
             last;
         }
         elsif ($response =~ /^DONE: /) {
-            my $msg = substr($response, length('DONE: '));
+            my $msg = san(substr($response, length('DONE: ')));
             print_block($MAGENTA . $msg . $RESET . "\n");
             # The LLM's answer ends this turn: put a new line between
             # it and the prompt where the next question is asked.
@@ -521,29 +522,39 @@ sub normalize_llm_content {
     return '' unless defined $content;
 
     $content =~ s/\r\n?/\n/g;
+    $content =~ s/\A\x{FEFF}//;    # strip a UTF-8 BOM if the model sends one
+
+    # Models occasionally wrap the whole reply, or just the command, in
+    # a Markdown code fence despite the protocol forbidding it.
+    my $unfenced = _strip_outer_code_fences($content);
 
     my ($kind, $body);
-    if ($content =~ /\A\s*(COMMAND|RESPONSE|DONE):[ \t]?(.*)\z/s) {
+    if ($unfenced =~ /\A\s*(COMMAND|RESPONSE|DONE):[ \t]?(.*)\z/s) {
         ($kind, $body) = ($1, $2);
     }
     else {
-        $body = $content;
+        $body = $unfenced;
     }
 
     if (defined $kind) {
+        # A model can accidentally emit several protocol lines in one
+        # reply, e.g. "COMMAND: echo hi\nRESPONSE: hi".  Only the first
+        # protocol item is valid; a later marker must never leak into
+        # the command text handed to the shell.
+        $body = _cut_trailing_protocol($body);
+        $body = _strip_outer_code_fences($body);
+
         if ($kind eq 'COMMAND') {
             my $cmd = _extract_dsml_command($body, 1);
             $body = defined $cmd ? $cmd : $body;
             $body = _strip_model_tags($body);
-            # Commands tolerate (and the shell ignores) surrounding space;
-            # trimming keeps the displayed $ line tidy.
+            $body = _strip_outer_code_fences($body);
             $body =~ s/\A\s+//;
             $body =~ s/\s+\z//;
         }
         else {
             # RESPONSE/DONE is human-readable text, never a command: only
-            # remove formatting debris and leave the wording (including
-            # any indentation) intact.
+            # remove formatting debris and leave the wording intact.
             $body = _strip_model_tags($body);
             $body =~ s/[ \t]+\z//;
             $body =~ s/\n+\z//;
@@ -556,12 +567,95 @@ sub normalize_llm_content {
     my $cmd = _extract_dsml_command($body);
     if (defined $cmd) {
         $cmd = _strip_model_tags($cmd);
+        $cmd = _strip_outer_code_fences($cmd);
         $cmd =~ s/\A\s+//;
         $cmd =~ s/\s+\z//;
         return "COMMAND: $cmd";
     }
 
-    return _strip_model_tags($content);
+    # The model may put a preamble before the protocol line ("Here is the
+    # command:\nCOMMAND: ...").  Recover that first protocol item rather
+    # than handing the whole reply to the shell or dropping it as
+    # unexpected.
+    if ($body =~ /(?:^|\n)[ \t]*(COMMAND|RESPONSE|DONE):[ \t]?(.*)\z/ms) {
+        my ($k, $b) = ($1, $2);
+        $b = _cut_trailing_protocol($b);
+        $b = _strip_outer_code_fences($b);
+        if ($k eq 'COMMAND') {
+            my $c = _extract_dsml_command($b, 1);
+            $b = defined $c ? $c : $b;
+            $b = _strip_model_tags($b);
+            $b = _strip_outer_code_fences($b);
+            $b =~ s/\A\s+//;
+            $b =~ s/\s+\z//;
+        }
+        else {
+            $b = _strip_model_tags($b);
+            $b =~ s/[ \t]+\z//;
+            $b =~ s/\n+\z//;
+        }
+        return "$k: $b";
+    }
+
+    return _strip_model_tags($unfenced);
+}
+
+## Remove a Markdown fence that wraps the whole text (or at least its
+## first/last line).  This keeps ```bash\n...\n``` from becoming part
+## of a shell command if the model disobeys the no-fences instruction.
+sub _strip_outer_code_fences {
+    my ($text) = @_;
+    return '' unless defined $text;
+
+    # A complete fence wrapping the whole text, optionally surrounded by
+    # blank lines: unwrap it and keep exactly the inner content.
+    if ($text =~ /\A[ \t\r\n]*```[^\n]*\n(.*?)\n?[ \t]*```[ \t]*\z/s) {
+        return $1;
+    }
+    # Otherwise only remove a fence at the beginning (a model that forgot
+    # the closing fence).  Never strip a closing fence from ordinary prose
+    # that merely contains a fenced code block.
+    $text =~ s/\A[ \t\r\n]*```[^\n]*\n//;
+    return $text;
+}
+
+## Keep only the first protocol item in a body that may contain extra
+## protocol lines.  The very first line belongs to the item that was
+## already recognized and is never cut.  Heredoc bodies are skipped so
+## ordinary text that happens to look like a protocol line inside a
+## here-document survives.
+sub _cut_trailing_protocol {
+    my ($body) = @_;
+    return '' unless defined $body;
+
+    my @lines = split /(?<=\n)/, $body;
+    my @kept;
+    my $heredoc_end;
+    my $first = 1;
+
+    for my $line (@lines) {
+        if (defined $heredoc_end) {
+            push @kept, $line;
+            (my $bare = $line) =~ s/\n\z//;
+            $bare =~ s/\A\t+//;
+            undef $heredoc_end if $bare eq $heredoc_end;
+            next;
+        }
+
+        if (!$first && $line =~ /\A[ \t]*(?:COMMAND|RESPONSE|DONE):/) {
+            last;
+        }
+
+        push @kept, $line;
+        $first = 0;
+
+        if ($line =~ /(?<!<)<<(?!<)-?[ \t]*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))/) {
+            my ($sq, $dq, $bare) = ($1, $2, $3);
+            $heredoc_end = defined $sq ? $sq : defined $dq ? $dq : $bare;
+        }
+    }
+
+    return join '', @kept;
 }
 
 ## Regex pieces for DSML tags.  The real delimiter is the fullwidth
@@ -714,11 +808,13 @@ sub _strip_model_tags {
     return $text;
 }
 
-## Run one shell command, stdout and stderr merged, like $(sh -c ...) ##
+## Run one Bash command, stdout and stderr merged, like $(bash -c ...) ##
 sub run_command {
     my ($cmd) = @_;
+    $cmd = san($cmd);
 
-    my $line = 'sh -c ' . sh_quote($cmd) . ' 2>&1';
+    my $shell = -x '/bin/bash' ? '/bin/bash' : 'bash';
+    my $line = sh_quote($shell) . ' -c ' . sh_quote($cmd) . ' 2>&1';
     my $output = qx{$line};
     my $rc = $?;
     $output = '' unless defined $output;
@@ -739,12 +835,11 @@ sub sh_quote {
     return "'$str'";
 }
 
-## Strip NUL bytes before a string becomes part of a shell command ##
-## Command output with binary data (e.g. head -c on an executable) ##
-## ends up in $history and then inside the prompt: execve() takes   ##
-## NUL-terminated strings, so a single NUL would silently truncate  ##
-## the jq command line and leave the shell with a broken,           ##
-## half-quoted program (Syntax error: Unterminated quoted string).  ##
+## Strip NUL bytes before a string is used as a shell command or   ##
+## serialized into the API payload.  execve() takes NUL-terminated  ##
+## strings, so a NUL would silently truncate a command or payload   ##
+## and can leave the shell with a broken, half-quoted program       ##
+## (Syntax error: Unterminated quoted string).                      ##
 sub san {
     my ($str) = @_;
     return '' unless defined $str;
