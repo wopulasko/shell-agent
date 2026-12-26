@@ -1122,8 +1122,23 @@ sub memory_context_message {
 ## start of the program and again after /prune, because a fresh       ##
 ## conversation starts the same way this program does.  Without $HOME  ##
 ## there is nowhere to keep the files and the feature stays off.       ##
+## True on a fresh installation: the persistent-memory seed files do  ##
+## not exist yet (read_or_seed would silently create them, so this    ##
+## check must happen BEFORE the first memory_read_all call).          ##
+sub memory_is_fresh {
+    return 0 unless length $MEMORY_DIR;
+    return (!-e $INDEX_FILE && !-e $SKILLS_FILE) ? 1 : 0;
+}
+
 sub memory_load {
     return unless length $MEMORY_DIR;
+    if (memory_is_fresh()) {
+        print $YELLOW
+            . 'agenti.pl: first run detected - no persistent memory yet.'
+            . "\n            Run setup.sh to create the memory seeds and\n"
+            . '            an example agent.conf, then configure a provider'
+            . " and a model there.\n" . $RESET;
+    }
     my ($index, $skills) = memory_read_all();
     push @messages,
         { role => 'user', content => memory_context_message($index, $skills) };
