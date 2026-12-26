@@ -138,13 +138,33 @@ my $MEM_MARKER   = 'Persistent memory';    # how the context message starts
 my $mem_slot;    # position of that message inside @messages
 
 ## Model / provider configuration: ~/.agent_memory/agent.conf.   ##
-##   provider <name> base=<url> key=<token>                      ##
+##   provider <name> base=<url> key=$ENV_VAR                     ##
 ##   model <provider>:<model-id> = 1|0                           ##
-## = 1 marks the ACTIVE model (last one wins); with no config    ##
-## file, or no active model, the agent falls back to the         ##
-## API_BASE / VIBE_KEY environment variables.                    ##
+## A key written as $NAME is read from the environment (falling  ##
+## back to ~/.profile, so a non-login shell still works); a      ##
+## literal key is used as-is.  = 1 marks the ACTIVE model (last  ##
+## one wins); with no config file, or no active model, the agent ##
+## falls back to the API_BASE / VIBE_KEY environment variables.  ##
 my $CONF_FILE = "$MEMORY_DIR/agent.conf";
 my ($CFG_BASE, $CFG_KEY, $CFG_MODEL);
+
+## Value of an environment variable, falling back to ~/.profile so the
+## agent also works when started from a shell that never sourced it.
+sub _conf_env {
+    my ($name) = @_;
+    return $ENV{$name} if defined $ENV{$name} && length $ENV{$name};
+    my $prof = (defined $ENV{HOME} && length $ENV{HOME} ? $ENV{HOME} : '')
+             . '/.profile';
+    open my $pf, '<', $prof or return '';
+    while (my $l = <$pf>) {
+        if ($l =~ /\A\s*(?:export\s+)?\Q$name\E=['"]?([^'"\s]*)['"]?\s*\z/) {
+            close $pf;
+            return $1;
+        }
+    }
+    close $pf;
+    return '';
+}
 
 sub config_load {
     open my $fh, '<', $CONF_FILE or return;
@@ -154,7 +174,9 @@ sub config_load {
         $line =~ s/\A\s+|\s+\z//g;
         next unless length $line;
         if ($line =~ /\Aprovider\s+(\S+)\s+base=(\S+)\s+key=(\S+)/) {
-            $prov{$1} = { base => $2, key => $3 };
+            my ($pn, $pb, $pk) = ($1, $2, $3);
+            $pk = _conf_env(substr($pk, 1)) if $pk =~ /\A\$/;
+            $prov{$pn} = { base => $pb, key => $pk };
         }
         elsif ($line =~ /\Amodel\s+(\S+?):(\S+)\s*=\s*([01])/) {
             push @models, [ $1, $2, $3 ];
