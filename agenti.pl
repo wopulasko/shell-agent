@@ -12,6 +12,7 @@ use warnings;
 use File::Path qw(make_path);    # ~/.agent_memory/ is created on demand
 use File::Temp qw(tempfile);     # request bodies must not live in argv
 use JSON::PP ();                 # build the API payload safely
+use Digest::SHA qw(sha256_hex);   # request fingerprint for the call log
 
 # Subdued, conventional ANSI colours:
 #   green   - user query
@@ -146,7 +147,7 @@ my $mem_slot;    # position of that message inside @messages
 ## one wins); with no config file, or no active model, the agent ##
 ## falls back to the API_BASE / VIBE_KEY environment variables.  ##
 my $CONF_FILE = "$MEMORY_DIR/agent.conf";
-my ($CFG_BASE, $CFG_KEY, $CFG_MODEL);
+my ($CFG_BASE, $CFG_KEY, $CFG_MODEL, $CFG_PROVIDER);
 
 ## Value of an environment variable, falling back to ~/.profile so the
 ## agent also works when started from a shell that never sourced it.
@@ -187,7 +188,8 @@ sub config_load {
         next unless $m->[2] eq '1' && $prov{$m->[0]};
         $CFG_BASE  = $prov{$m->[0]}{base};
         $CFG_KEY   = $prov{$m->[0]}{key};
-        $CFG_MODEL = $m->[1];
+        $CFG_MODEL    = $m->[1];
+        $CFG_PROVIDER = $m->[0];
     }
 }
 
@@ -484,6 +486,41 @@ sub print_block {
     $after_blank = 0;
 }
 
+## Record one API call in ~/.agent_memory/llm_calls.sqlite through the
+## llm_log.py helper.  Logging is best-effort: a missing helper, a
+## missing python3 or a broken database must never break the agent, so
+## the child's output is discarded and its exit status ignored.
+sub llm_log_call {
+    my ($http_status, $latency_ms, $body_path, $payload) = @_;
+
+    my $logger = "$MEMORY_DIR/skills/llm_log.py";
+    return unless -f $logger;
+
+    my @cmd = (
+        'python3', $logger, 'log',
+        '--provider',      ($CFG_PROVIDER // 'unknown'),
+        '--model',         ($CFG_MODEL    // 'deepseek-v4.1-flash-1214'),
+        '--endpoint',      ($CFG_BASE     // ''),
+        '--response-file', $body_path,
+        '--request-hash',  sha256_hex($payload // ''),
+    );
+    push @cmd, '--http-status', $http_status
+        if defined $http_status && $http_status =~ /\A\d+\z/;
+    push @cmd, '--latency-ms', $latency_ms if defined $latency_ms;
+
+    local $| = 1;    # flush pending output before the fork
+    my $pid = fork();
+    return unless defined $pid;
+    if (!$pid) {
+        open STDOUT, '>', '/dev/null';
+        open STDERR, '>', '/dev/null';
+        exec @cmd;
+        exit 1;
+    }
+    waitpid $pid, 0;
+    return;
+}
+
 ## Ask the LLM for the next step; returns its raw answer ##
 ## $messages carries the conversation so far (oldest first) so the LLM ##
 ## keeps the context of everything that happened before this request.  ##
@@ -522,25 +559,51 @@ sub llm_response {
     print {$payload_fh} $payload;
     close $payload_fh;
 
+    # curl writes the body to a file and prints the HTTP status and the
+    # total request time on stdout.  Keeping the body in a file lets the
+    # call be logged verbatim even when it is not valid JSON, and the
+    # status plus the timing are what the log needs to tell a real answer
+    # from a silent failure.
+    my ($body_fh, $body_path) = tempfile(
+        'agenti-response-XXXXXX', TMPDIR => 1, UNLINK => 1
+    );
+    close $body_fh;
+
     my @curl = (
         'curl', '-s',
+        '-o', $body_path,
+        '-w', '%{http_code} %{time_total}',
         '-H', 'Authorization: Bearer ' . ($CFG_KEY // $ENV{VIBE_KEY} // ''),
         '-H', 'Content-Type: application/json',
         '-d', '@' . $payload_path,
         ($CFG_BASE // $ENV{API_BASE} // '') . '/chat/completions',
     );
 
-    my $response = '';
+    my $meta = '';
     if (open my $curl_out, '-|', @curl) {
         local $/;
-        $response = <$curl_out>;
-        $response = '' unless defined $response;
+        $meta = <$curl_out>;
+        $meta = '' unless defined $meta;
         close $curl_out;
     }
     else {
         warn "agenti.pl: cannot run curl: $!\n";
         return '';
     }
+
+    my ($http_status, $time_total) = split ' ', $meta;
+    my $latency_ms = defined $time_total ? int($time_total * 1000) : undef;
+
+    my $response = '';
+    if (open my $body_in, '<', $body_path) {
+        binmode $body_in, ':raw';
+        local $/;
+        $response = <$body_in>;
+        $response = '' unless defined $response;
+        close $body_in;
+    }
+
+    llm_log_call($http_status, $latency_ms, $body_path, $payload);
 
     my $decoded = eval { JSON::PP->new->utf8->decode($response) };
     my $content;
