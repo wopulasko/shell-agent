@@ -490,11 +490,17 @@ sub print_block {
 ## llm_log.py helper.  Logging is best-effort: a missing helper, a
 ## missing python3 or a broken database must never break the agent, so
 ## the child's output is discarded and its exit status ignored.
+our $llm_log_warned = 0;
+
 sub llm_log_call {
     my ($http_status, $latency_ms, $body_path, $payload) = @_;
 
     my $logger = "$MEMORY_DIR/skills/llm_log.py";
-    return unless -f $logger;
+    if (!-f $logger) {
+        warn "agenti.pl: $logger not found, LLM calls will not be logged\n"
+            unless $llm_log_warned++;
+        return;
+    }
 
     my @cmd = (
         'python3', $logger, 'log',

@@ -68,9 +68,22 @@ Each entry below names the file and says when it is worth using.
 
 ## Registered skills
 
-- (no skills registered yet)
+- `llm_log.py` - SQLite logger for LLM API calls, installed by setup.sh; the agent calls it automatically after every request. Usage: `llm_log.py init`; `llm_log.py log ...`; `llm_log.py report [--days N]`; `llm_log.py prune ...`. DB `~/.agent_memory/llm_calls.sqlite` (override with LLM_LOG_DB).
 SKILLS_EOF
     echo "create $MEM/skills/skills.md"
+fi
+
+if [ -e "$MEM/skills/llm_log.py" ]; then
+    echo "keep   $MEM/skills/llm_log.py (already exists)"
+else
+    SRC="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/llm_log.py"
+    if [ -f "$SRC" ]; then
+        cp "$SRC" "$MEM/skills/llm_log.py"
+        chmod +x "$MEM/skills/llm_log.py"
+        echo "create $MEM/skills/llm_log.py"
+    else
+        echo "skip   $MEM/skills/llm_log.py (llm_log.py not found next to setup.sh)"
+    fi
 fi
 
 if [ -e "$CONF" ]; then
