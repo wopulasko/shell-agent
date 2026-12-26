@@ -79,7 +79,12 @@ Persistent memory:
   files within their word limits.  They are loaded even with
   --no-context: persistent memory is not conversation context.
 
-Environment:
+Configuration:
+  ~/.agent_memory/agent.conf lists the providers (base URL + bearer
+  token) and the models; a line "model <provider>:<id> = 1" marks
+  the ACTIVE model.  With no config file, the environment is used:
+
+Environment (fallback):
   API_BASE  Base URL of the chat-completions API.
   VIBE_KEY  Bearer token for the API.
 
@@ -132,7 +137,41 @@ my $SKILLS_LIMIT = 2000;
 my $MEM_MARKER   = 'Persistent memory';    # how the context message starts
 my $mem_slot;    # position of that message inside @messages
 
+## Model / provider configuration: ~/.agent_memory/agent.conf.   ##
+##   provider <name> base=<url> key=<token>                      ##
+##   model <provider>:<model-id> = 1|0                           ##
+## = 1 marks the ACTIVE model (last one wins); with no config    ##
+## file, or no active model, the agent falls back to the         ##
+## API_BASE / VIBE_KEY environment variables.                    ##
+my $CONF_FILE = "$MEMORY_DIR/agent.conf";
+my ($CFG_BASE, $CFG_KEY, $CFG_MODEL);
+
+sub config_load {
+    open my $fh, '<', $CONF_FILE or return;
+    my (%prov, @models);
+    while (my $line = <$fh>) {
+        $line =~ s/#.*//;
+        $line =~ s/\A\s+|\s+\z//g;
+        next unless length $line;
+        if ($line =~ /\Aprovider\s+(\S+)\s+base=(\S+)\s+key=(\S+)/) {
+            $prov{$1} = { base => $2, key => $3 };
+        }
+        elsif ($line =~ /\Amodel\s+(\S+?):(\S+)\s*=\s*([01])/) {
+            push @models, [ $1, $2, $3 ];
+        }
+    }
+    close $fh;
+    for my $m (@models) {
+        next unless $m->[2] eq '1' && $prov{$m->[0]};
+        $CFG_BASE  = $prov{$m->[0]}{base};
+        $CFG_KEY   = $prov{$m->[0]}{key};
+        $CFG_MODEL = $m->[1];
+    }
+}
+
+
 memory_load();
+config_load();
 
 while (1) {
     # A message passed on the command line is taken as the very first
@@ -446,7 +485,7 @@ sub llm_response {
     };
 
     my $payload = JSON::PP->new->encode({
-        model       => 'deepseek-v4.1-flash-1214',
+        model       => ($CFG_MODEL // 'deepseek-v4.1-flash-1214'),
         messages    => \@payload_messages,
         temperature => 0,
     });
@@ -463,10 +502,10 @@ sub llm_response {
 
     my @curl = (
         'curl', '-s',
-        '-H', 'Authorization: Bearer ' . ($ENV{VIBE_KEY} // ''),
+        '-H', 'Authorization: Bearer ' . ($CFG_KEY // $ENV{VIBE_KEY} // ''),
         '-H', 'Content-Type: application/json',
         '-d', '@' . $payload_path,
-        ($ENV{API_BASE} // '') . '/chat/completions',
+        ($CFG_BASE // $ENV{API_BASE} // '') . '/chat/completions',
     );
 
     my $response = '';
