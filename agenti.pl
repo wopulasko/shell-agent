@@ -298,6 +298,10 @@ PROMPT
                         { role => 'assistant', content => $response }
             unless $no_context;
 
+        # Permanent conversation history (messages table in the LLM db).
+        llm_log_message('user',      $prompt);
+        llm_log_message('assistant', $response);
+
         if ($response =~ /^COMMAND: /) {
             my $cmd = san(substr($response, length('COMMAND: ')));
 
@@ -515,6 +519,38 @@ sub llm_log_call {
     push @cmd, '--latency-ms', $latency_ms if defined $latency_ms;
 
     local $| = 1;    # flush pending output before the fork
+    my $pid = fork();
+    return unless defined $pid;
+    if (!$pid) {
+        open STDOUT, '>', '/dev/null';
+        open STDERR, '>', '/dev/null';
+        exec @cmd;
+        exit 1;
+    }
+    waitpid $pid, 0;
+    return;
+}
+
+## Best-effort per-turn conversation history: append one row to the     ##
+## permanent 'messages' table via llm_log.py message.  Never fatal.     ##
+our $llm_msg_session;
+
+sub llm_log_message {
+    my ($role, $content) = @_;
+    return unless defined $content && length $content;
+
+    my $logger = "$MEMORY_DIR/skills/llm_log.py";
+    return unless -f $logger;
+    $llm_msg_session //= "$$-" . int(time());
+
+    my @cmd = (
+        'python3', $logger, 'message',
+        '--role',      $role,
+        '--content',   $content,
+        '--session-id', $llm_msg_session,
+    );
+
+    local $| = 1;
     my $pid = fork();
     return unless defined $pid;
     if (!$pid) {
