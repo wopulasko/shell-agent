@@ -299,7 +299,7 @@ PROMPT
             unless $no_context;
 
         # Permanent conversation history (messages table in the LLM db).
-        llm_log_message('user',      $prompt);
+        llm_log_message('user',      $task);
         llm_log_message('assistant', $response);
 
         if ($response =~ /^COMMAND: /) {
