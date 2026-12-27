@@ -39,6 +39,17 @@ CREATE TABLE IF NOT EXISTS api_bodies (
   raw     TEXT NOT NULL,
   created TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS messages (
+  id         INTEGER PRIMARY KEY,
+  ts         TEXT NOT NULL DEFAULT (datetime('now')),
+  role       TEXT NOT NULL,
+  content    TEXT NOT NULL,
+  model      TEXT,
+  call_id    INTEGER,
+  session_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_messages_ts      ON messages(ts);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
 """
 
 
@@ -170,6 +181,18 @@ def cmd_log(a):
         r["cost_currency"] or ""))
 
 
+def cmd_message(a):
+    con = connect()
+    con.executescript(SCHEMA)
+    con.execute(
+        "INSERT INTO messages (ts, role, content, model, call_id, session_id)"
+        " VALUES (?,?,?,?,?,?)",
+        (a.ts or now(), a.role, a.content, a.model, a.call_id, a.session_id))
+    con.commit()
+    con.close()
+    print("message stored")
+
+
 def cmd_report(a):
     con = connect()
     con.executescript(SCHEMA)
@@ -239,6 +262,15 @@ def main():
     p.add_argument("--call-days", type=int, default=0,
                    help="also drop call rows older than this many days (0 = keep)")
     p.set_defaults(func=cmd_prune)
+
+    p = sub.add_parser("message", help="append one conversation-history row (permanent, never pruned)")
+    p.add_argument("--role", required=True, choices=["user", "assistant", "system", "tool"])
+    p.add_argument("--content", required=True)
+    p.add_argument("--model")
+    p.add_argument("--call-id", type=int)
+    p.add_argument("--session-id")
+    p.add_argument("--ts")
+    p.set_defaults(func=cmd_message)
 
     p = sub.add_parser("report", help="summarise recent calls")
     p.add_argument("--days", type=int, default=7)
