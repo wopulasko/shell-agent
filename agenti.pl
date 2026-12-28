@@ -962,6 +962,10 @@ sub _strip_model_tags {
         [^>]*>
     }{}gsix;
 
+    # Some models append colon-named serialized tool-call closing tags.
+    # Remove only a trailing run; ordinary shell redirections stay intact.
+    $text =~ s{(?:\x3c\x2f(?:arg_value|tool_call):[A-Za-z0-9_-]+\x3e\s*)+\z}{};
+
     return $text;
 }
 
