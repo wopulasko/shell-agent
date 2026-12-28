@@ -274,19 +274,18 @@ task yields a reusable skill, put the script in
 files with a shell command when needed and never let either file
 exceed its word limit.
 
-Return EXACTLY ONE of these lines and nothing else:
+Return one or more protocol items, in the order you want them handled:
 COMMAND: <one Bash command>
 RESPONSE: <plain-text reply to the user>
 DONE: <short explanation>
 
 Use COMMAND only when a Bash command must be run to accomplish the
-task.  Use RESPONSE for ordinary conversation: greetings, questions,
-small talk and any message that needs no shell - answer with text
-alone and never invoke a shell just to reply.  Use DONE when the
-executed commands have completed the task; add a short explanation.
+task. Use RESPONSE for ordinary conversation or to explain what you
+are doing. You may combine RESPONSE and COMMAND in one reply; the
+harness handles both. Use DONE when the executed commands have
+completed the task; add a short explanation.
 
-Never return more than one of those lines in a reply, and never wrap a
-command in markdown fences.
+Never wrap a command in markdown fences.
 PROMPT
         chomp $prompt;
 
@@ -302,68 +301,62 @@ PROMPT
         llm_log_message('user',      $task);
         llm_log_message('assistant', $response);
 
-        if ($response =~ /^COMMAND: /) {
-            my $cmd = san(substr($response, length('COMMAND: ')));
 
-            print_block($YELLOW . '$ ' . $cmd . $RESET . "\n");
-            print $YELLOW . 'Execute? [y/N] ' . $RESET;
-            my $answer = <STDIN>;
-            $answer = '' unless defined $answer;
-            chomp $answer;
-            $answer =~ s/^\s+//;
-            $answer =~ s/\s+$//;
-
-            # End the confirmation line: a terminal echoed the answer,
-            # a pipe did not.  The blank line keeps the answer and
-            # whatever it triggered apart as separate blocks of text.
-            print "\n" unless -t STDIN;
+        my @actions = parse_llm_actions($response);
+        if (!@actions) {
+            print STDERR ($after_blank ? "" : "\n")
+                . $CYAN . "Unexpected LLM response:" . $RESET . "\n"
+                . $MAGENTA . $response . $RESET . "\n";
             print "\n";
             $after_blank = 1;
+            last;
+        }
 
-            if ($answer eq 'y' || $answer eq 'Y') {
-                my ($output, $status) = run_command($cmd);
-                memory_sync();    # the command may have just rewritten
-                                   # the memory files: cap + refresh now
+        my $ran_command = 0;
+        my $aborted = 0;
+        for my $action (@actions) {
+            my $kind = $action->{kind};
+            my $msg = san($action->{body});
 
-                print_block($CYAN . $output . $RESET . "\n")
-                    if length $output;
+            if ($kind eq "COMMAND") {
+                print_block($YELLOW . "\$ " . $msg . $RESET . "\n");
+                print $YELLOW . "Execute? [y/N] " . $RESET;
+                my $answer = <STDIN>;
+                $answer = "" unless defined $answer;
+                chomp $answer;
+                $answer =~ s/^\s+//;
+                $answer =~ s/\s+$//;
 
-                $history .= "\n" . '$ ' . $cmd . "\n" . $output
-                    . "\n" . 'exit=' . $status;
+                print "\n" unless -t STDIN;
+                print "\n";
+                $after_blank = 1;
+
+                if ($answer eq "y" || $answer eq "Y") {
+                    my ($output, $status) = run_command($msg);
+                    memory_sync();
+                    print_block($CYAN . $output . $RESET . "\n")
+                        if length $output;
+                    $history .= "\n" . "\$ " . $msg . "\n" . $output
+                        . "\n" . "exit=" . $status;
+                    $ran_command = 1;
+                }
+                else {
+                    print_block($CYAN . "Task aborted." . $RESET . "\n");
+                    $aborted = 1;
+                    last;
+                }
             }
             else {
-                print_block($CYAN . 'Task aborted.' . $RESET . "\n");
-                last;
+                print_block($MAGENTA . $msg . $RESET . "\n");
+                print "\n";
+                $after_blank = 1;
             }
         }
-        elsif ($response =~ /^RESPONSE: /) {
-            my $msg = san(substr($response, length('RESPONSE: ')));
-            print_block($MAGENTA . $msg . $RESET . "\n");
-            # A chat answer ends this turn just like DONE, but nothing
-            # was executed, so the execution history stays untouched.
-            print "\n";
-            $after_blank = 1;
-            last;
+
+        if (!$aborted && $ran_command && $actions[-1]{kind} eq "COMMAND") {
+            next;
         }
-        elsif ($response =~ /^DONE: /) {
-            my $msg = san(substr($response, length('DONE: ')));
-            print_block($MAGENTA . $msg . $RESET . "\n");
-            # The LLM's answer ends this turn: put a new line between
-            # it and the prompt where the next question is asked.
-            print "\n";
-            $after_blank = 1;
-            last;
-        }
-        else {
-            print STDERR ($after_blank ? '' : "\n")
-                . $CYAN . 'Unexpected LLM response:' . $RESET . "\n"
-                . $MAGENTA . $response . $RESET . "\n";
-            # Even a malformed answer ends this turn: keep the next
-            # question on the far side of a new line as well.
-            print "\n";
-            $after_blank = 1;
-            last;
-        }
+        last;
     }
 
     # The turn is over: re-enforce the memory word caps (its last
@@ -658,10 +651,8 @@ sub llm_response {
     }
     return '' unless defined $content;
 
-    # DeepSeek sometimes leaks its DSML tool-call markup into the reply
-    # despite the plain-text COMMAND:/RESPONSE:/DONE: protocol.  Turn a
-    # leaked bash call back into the protocol and strip the leftover tags
-    # before the main loop looks at the response.
+    # Normalize line endings and fences here; parse_llm_actions() handles
+    # protocol items and leaked DSML tool-call markup.
     $content = normalize_llm_content($content);
 
     # Keep the function's historical return convention: UTF-8 bytes with
@@ -685,85 +676,85 @@ sub llm_response {
 ## None of that markup may reach the shell: it is not a command.
 sub normalize_llm_content {
     my ($content) = @_;
-    return '' unless defined $content;
-
+    return "" unless defined $content;
     $content =~ s/\r\n?/\n/g;
-    $content =~ s/\A\x{FEFF}//;    # strip a UTF-8 BOM if the model sends one
+    $content =~ s/\A\x{FEFF}//;
+    return _strip_outer_code_fences($content);
 
-    # Models occasionally wrap the whole reply, or just the command, in
-    # a Markdown code fence despite the protocol forbidding it.
-    my $unfenced = _strip_outer_code_fences($content);
+}
 
-    my ($kind, $body);
-    if ($unfenced =~ /\A\s*(COMMAND|RESPONSE|DONE):[ \t]?(.*)\z/s) {
-        ($kind, $body) = ($1, $2);
+sub parse_llm_actions {
+    my ($text) = @_;
+    return () unless defined $text;
+    utf8::decode($text);
+    $text = _strip_outer_code_fences($text);
+    my @lines = split /(?<=\n)/, $text;
+    my (@raw, $kind, $body);
+    my $heredoc_end;
+
+    for my $line (@lines) {
+        (my $bare = $line) =~ s/\n\z//;
+        my $in_heredoc = defined $heredoc_end;
+        if (!$in_heredoc && $bare =~ /\A[ \t]*(COMMAND|RESPONSE|DONE):[ \t]?(.*)\z/) {
+            if (defined $kind) {
+                push @raw, { kind => $kind, body => $body };
+            }
+            $kind = $1;
+            $body = $2;
+            $body .= "\n" if $line =~ /\n\z/;
+        }
+        elsif (defined $kind) {
+            $body .= $line;
+        }
+
+        if (defined $heredoc_end) {
+            (my $end = $bare) =~ s/\A\t+//;
+            undef $heredoc_end if $end eq $heredoc_end;
+        }
+        elsif ($bare =~ /(?<!<)<<(?!<)-?[ \t]*(?:\x27([^\x27]+)\x27|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))/) {
+            my ($sq, $dq, $delim) = ($1, $2, $3);
+            $heredoc_end = defined $sq ? $sq : defined $dq ? $dq : $delim;
+        }
     }
-    else {
-        $body = $unfenced;
-    }
-
     if (defined $kind) {
-        # A model can accidentally emit several protocol lines in one
-        # reply, e.g. "COMMAND: echo hi\nRESPONSE: hi".  Only the first
-        # protocol item is valid; a later marker must never leak into
-        # the command text handed to the shell.
-        $body = _cut_trailing_protocol($body);
-        $body = _strip_outer_code_fences($body);
-
-        if ($kind eq 'COMMAND') {
-            my $cmd = _extract_dsml_command($body, 1);
-            $body = defined $cmd ? $cmd : $body;
-            $body = _strip_model_tags($body);
-            $body = _strip_outer_code_fences($body);
-            $body =~ s/\A\s+//;
-            $body =~ s/\s+\z//;
-        }
-        else {
-            # RESPONSE/DONE is human-readable text, never a command: only
-            # remove formatting debris and leave the wording intact.
-            $body = _strip_model_tags($body);
-            $body =~ s/[ \t]+\z//;
-            $body =~ s/\n+\z//;
-        }
-        return "$kind: $body";
+        push @raw, { kind => $kind, body => $body };
     }
 
-    # A leaked DSML bash call may arrive without a COMMAND: prefix at all.
-    # In that case the markup itself makes the intent unambiguous.
-    my $cmd = _extract_dsml_command($body);
-    if (defined $cmd) {
+    if (!@raw) {
+        my $cmd = _extract_dsml_command($text);
+        return () unless defined $cmd;
         $cmd = _strip_model_tags($cmd);
         $cmd = _strip_outer_code_fences($cmd);
         $cmd =~ s/\A\s+//;
         $cmd =~ s/\s+\z//;
-        return "COMMAND: $cmd";
+        utf8::encode($cmd);
+        return ({ kind => "COMMAND", body => $cmd });
     }
 
-    # The model may put a preamble before the protocol line ("Here is the
-    # command:\nCOMMAND: ...").  Recover that first protocol item rather
-    # than handing the whole reply to the shell or dropping it as
-    # unexpected.
-    if ($body =~ /(?:^|\n)[ \t]*(COMMAND|RESPONSE|DONE):[ \t]?(.*)\z/ms) {
-        my ($k, $b) = ($1, $2);
-        $b = _cut_trailing_protocol($b);
+    my @actions;
+    for my $item (@raw) {
+        my $k = $item->{kind};
+        my $b = $item->{body};
         $b = _strip_outer_code_fences($b);
-        if ($k eq 'COMMAND') {
-            my $c = _extract_dsml_command($b, 1);
-            $b = defined $c ? $c : $b;
+        if ($k eq "COMMAND") {
+            my $cmd = _extract_dsml_command($b, 1);
+            $b = $cmd if defined $cmd;
             $b = _strip_model_tags($b);
-            $b = _strip_outer_code_fences($b);
             $b =~ s/\A\s+//;
             $b =~ s/\s+\z//;
+            next unless length $b;
         }
         else {
             $b = _strip_model_tags($b);
             $b =~ s/[ \t]+\z//;
             $b =~ s/\n+\z//;
         }
-        return "$k: $b";
+        utf8::encode($b);
+        push @actions, { kind => $k, body => $b };
+        last if $k eq "DONE";
     }
+    return @actions;
 
-    return _strip_model_tags($unfenced);
 }
 
 ## Remove a Markdown fence that wraps the whole text (or at least its
