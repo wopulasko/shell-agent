@@ -142,20 +142,20 @@ my $mem_slot;    # position of that message inside @messages
 ##   provider <name> base=<url> key=$ENV_VAR                     ##
 ##   model <provider>:<model-id> = 1|0                           ##
 ## A key written as $NAME is read from the environment (falling  ##
-## back to ~/.profile, so a non-login shell still works); a      ##
+## back to ~/.secret, so a non-login shell still works); a      ##
 ## literal key is used as-is.  = 1 marks the ACTIVE model (last  ##
 ## one wins); with no config file, or no active model, the agent ##
 ## falls back to the API_BASE / VIBE_KEY environment variables.  ##
 my $CONF_FILE = "$MEMORY_DIR/agent.conf";
 my ($CFG_BASE, $CFG_KEY, $CFG_MODEL, $CFG_PROVIDER);
 
-## Value of an environment variable, falling back to ~/.profile so the
+## Value of an environment variable, falling back to ~/.secret so the
 ## agent also works when started from a shell that never sourced it.
 sub _conf_env {
     my ($name) = @_;
     return $ENV{$name} if defined $ENV{$name} && length $ENV{$name};
     my $prof = (defined $ENV{HOME} && length $ENV{HOME} ? $ENV{HOME} : '')
-             . '/.profile';
+             . '/.secret';
     open my $pf, '<', $prof or return '';
     while (my $l = <$pf>) {
         if ($l =~ /\A\s*(?:export\s+)?\Q$name\E=['"]?([^'"\s]*)['"]?\s*\z/) {
@@ -615,10 +615,10 @@ sub llm_response {
         'curl', '-s',
         '-o', $body_path,
         '-w', '%{http_code} %{time_total}',
-        '-H', 'Authorization: Bearer ' . ($CFG_KEY // $ENV{VIBE_KEY} // ''),
+        '-H', 'Authorization: Bearer ' . ($CFG_KEY // _conf_env("VIBE_KEY") // ''),
         '-H', 'Content-Type: application/json',
         '-d', '@' . $payload_path,
-        ($CFG_BASE // $ENV{API_BASE} // '') . '/chat/completions',
+        ($CFG_BASE // _conf_env("API_BASE") // '') . '/chat/completions',
     );
 
     my $meta = '';
